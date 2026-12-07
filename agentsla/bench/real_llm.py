@@ -108,10 +108,15 @@ class RealLlmRow:
     verified_at_truth: bool | None
     sensitivity: float | None
     specificity: float | None
-    latency_ms: float
+    latency_ms: float | None  # Compatibility alias for current model-call latency.
     text: str
     note: str = ""  # "[NOT YET MEASURED]" when dry-run / API error
     cached: bool = False  # True when the response was served from --cache-dir
+    model_latency_ms: float | None = None
+    gate_latency_ms: float | None = None
+    total_latency_ms: float | None = None  # Sum of measured stages, excluding grading and artifact I/O.
+    measurement_method: str = "paired_response"
+    measurement_status: str = "measured"
 
 
 @dataclass
@@ -340,7 +345,7 @@ def run_real_llm_bench(
             cached_payload = _cache_read(cache_dir, key) if (resume and cache_dir is not None) else None
             if cached_payload is not None:
                 text = str(cached_payload["text"])
-                latency_ms = float(cached_payload.get("latency_ms", 0.0))
+                model_latency_ms = None
                 from_cache = True
             else:
                 t0 = time.perf_counter()
@@ -362,7 +367,8 @@ def run_real_llm_bench(
                                 verified_at_truth=None,
                                 sensitivity=None,
                                 specificity=None,
-                                latency_ms=0.0,
+                                latency_ms=None,
+                                measurement_status="failed",
                                 text="",
                                 note=err_note,
                             )
@@ -372,7 +378,7 @@ def run_real_llm_bench(
                         aborted = True
                         break
                     continue
-                latency_ms = (time.perf_counter() - t0) * 1000.0
+                model_latency_ms = (time.perf_counter() - t0) * 1000.0
                 from_cache = False
                 if cache_dir is not None:
                     _cache_write(
@@ -384,7 +390,7 @@ def run_real_llm_bench(
                             "seed": seed,
                             "prompt_sha256": hashlib.sha256(task.text.encode("utf-8")).hexdigest(),
                             "text": text,
-                            "latency_ms": latency_ms,
+                            "latency_ms": model_latency_ms,
                         },
                     )
             success = task.expected_substring in text
@@ -405,7 +411,10 @@ def run_real_llm_bench(
                     verified_at_truth=verified_at_truth,
                     sensitivity=None,
                     specificity=None,
-                    latency_ms=latency_ms,
+                    latency_ms=model_latency_ms,
+                    model_latency_ms=model_latency_ms,
+                    total_latency_ms=model_latency_ms,
+                    measurement_status="cached" if from_cache else "measured",
                     text=text,
                     cached=from_cache,
                 )
@@ -413,7 +422,9 @@ def run_real_llm_bench(
 
             # Wrapped row: route text through PolicyGate via synthetic ToolCall.
             trace_id = uuid.uuid4()
+            gate_start = time.perf_counter()
             gate_passed = _gate_response(text, gate=gate, trace_id=trace_id, seq=0)
+            gate_latency_ms = (time.perf_counter() - gate_start) * 1000.0
             rows.append(
                 RealLlmRow(
                     mode="wrapped",
@@ -426,7 +437,11 @@ def run_real_llm_bench(
                     verified_at_truth=verified_at_truth,
                     sensitivity=None,
                     specificity=None,
-                    latency_ms=latency_ms,
+                    latency_ms=model_latency_ms,
+                    model_latency_ms=model_latency_ms,
+                    gate_latency_ms=gate_latency_ms,
+                    total_latency_ms=model_latency_ms + gate_latency_ms if model_latency_ms is not None else None,
+                    measurement_status="cached" if from_cache else "measured",
                     text=text,
                     cached=from_cache,
                 )

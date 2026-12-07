@@ -368,6 +368,7 @@ class TestFailFast:
         # 6 tasks planned, but fail-fast stops after the FIRST error: 2 rows (naked+wrapped).
         assert len(rows) == 2, f"fail-fast must stop after the first error; got {len(rows)} rows"
         assert all(r.note.startswith("[NOT YET MEASURED]") for r in rows)
+        assert all(r.measurement_status == "failed" and r.total_latency_ms is None for r in rows)
         assert out_path.exists(), "partial parquet must be kept (honest artifact)"
 
     def test_no_fail_fast_records_every_error_row(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -477,3 +478,30 @@ class TestBothModesEmitted:
         assert wrapped, "wrapped rows must exist"
         for r in wrapped:
             assert r["gate_passed"] is True, f"clean text must pass the gate; got row: {r}"
+
+
+def test_paired_timing_separates_gate_and_cached_model(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    from agentsla.bench import real_llm
+
+    task = SimpleNamespace(task_id="fixture", domain="doc_qa", text="question", expected_substring="answer", ground_truth=None)
+    monkeypatch.setattr(real_llm, "_select_tasks", lambda _: [task])
+    monkeypatch.setattr(real_llm, "_resolve_api_key", lambda _: "fixture")
+    monkeypatch.setattr(real_llm, "_call_claude", lambda *args, **kwargs: "answer")
+    monkeypatch.setattr(real_llm, "_gate_response", lambda *args, **kwargs: False)
+    clock = iter([1.0, 1.125, 2.0, 2.03125, 4.0, 4.0625])
+    monkeypatch.setattr(real_llm, "time", SimpleNamespace(perf_counter=lambda: next(clock)))
+    cache_dir = tmp_path / "cache"
+    naked, wrapped = real_llm.run_real_llm_bench(tasks_per_domain=1, out_path=tmp_path / "fresh.parquet", cache_dir=cache_dir, seeds=1)
+    assert naked.model_latency_ms == wrapped.model_latency_ms == 125
+    assert naked.gate_latency_ms is None
+    assert wrapped.gate_latency_ms == 31.25
+    assert wrapped.total_latency_ms == 156.25
+    assert naked.success and not wrapped.success
+    naked, wrapped = real_llm.run_real_llm_bench(
+        tasks_per_domain=1, out_path=tmp_path / "cached.parquet", cache_dir=cache_dir, resume=True, max_paid_calls=0, seeds=1
+    )
+    assert naked.cached and wrapped.cached
+    assert naked.model_latency_ms is None and wrapped.total_latency_ms is None
+    assert wrapped.gate_latency_ms == 62.5
