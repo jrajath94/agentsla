@@ -69,7 +69,19 @@ Use `pytest` fixtures for common setup.
 
 ## Release
 
-Releases follow [semantic versioning](https://semver.org/). Maintainers tag releases on `main`.
+Ordinary pull requests can merge into `main` between releases. CI checks that
+the latest stable tag is reachable from `origin/main`, that its own
+`pyproject.toml` and `CHANGELOG.md` agree with the tag, and that the
+checked-out project version matches its changelog.
+
+Releases follow [semantic versioning](https://semver.org/). For a release,
+update the package version and changelog, then tag the release commit on
+`main`. The release workflow checks that the tag, GitHub event, and checkout
+resolve to the same commit before building and again before publishing.
+For a manual retry, select the existing release tag as the workflow ref.
+The tag can remain at the release commit while `main` advances. Releases
+published outside the tag workflow receive the same read-only check with
+the validator from `main`.
 
 ## Questions?
 
