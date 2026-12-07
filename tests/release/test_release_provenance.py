@@ -1,165 +1,105 @@
-"""Release-provenance invariants for AgentSLA.
+"""Use actual commit and annotated-tag objects to check release validation."""
 
-Pins that the latest release version is reachable from ``main`` HEAD.
-If a fresh ``git clone`` + ``git checkout <latest>`` would land on a
-phase branch instead of ``main``, the version-on-disk is consistent
-(pin :mod:`test_release_consistency`) but the version a contributor
-gets from default branch is *not* — invariant fails.
-
-Concrete drift this catches: a v1.0.0 tag pushed onto a
-``phase-3/writeup-integrity`` branch where ``main`` is still at v0.2.x.
-The reader of the repo never sees the latest stable on the branch
-that GitHub's default checkout uses.
-"""
-
-from __future__ import annotations
-
-import os
-import subprocess
 from pathlib import Path
 
 import pytest
 
-REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+from scripts.check_release import git, validate_history, validate_release
 
 
-# ``main`` invariants only hold after the release branch is merged. On
-# a PR build, the latest tag is by construction on the PR's head branch,
-# NOT on ``main`` — the invariant will fire until the PR is merged.
-# Skip these two gates on ``pull_request`` events; they catch real drift
-# on push-to-main. Mirrors the env-var branching in
-# :mod:`test_release_consistency:_branch_tip_ref`.
-_IS_PR_BUILD = os.environ.get("GITHUB_EVENT_NAME") == "pull_request"
-
-skip_on_pr = pytest.mark.skipif(
-    _IS_PR_BUILD,
-    reason=("main invariants only hold AFTER merge; on pull_request the release tag is on the PR's head branch, not main"),
-)
+def write_metadata(repo: Path, version: str, tag: str) -> None:
+    (repo / "pyproject.toml").write_text(f'[project]\nversion = "{version}"\n', encoding="utf-8")
+    (repo / "CHANGELOG.md").write_text(f"# Changelog\n\n## [{tag}]\n", encoding="utf-8")
 
 
-def _latest_release_tag() -> str:
-    """Reuse the consistency test's filter so both suites share one definition."""
-    from tests.release.test_release_consistency import _latest_git_tag
-
-    return _latest_git_tag()
-
-
-def _branch_tip_ref() -> str:
-    """Reuse the consistency test's branch-tip resolver.
-
-    PR-build HEAD = synthetic merge commit; this resolves to
-    ``origin/<branch>`` so the invariant compares against the actual
-    branch tip in both ``pull_request`` and ``push`` events.
-    """
-    from tests.release.test_release_consistency import _branch_tip_ref as _resolve
-
-    return _resolve()
+@pytest.fixture
+def released_repo(tmp_path: Path) -> Path:
+    repo = tmp_path
+    git(repo, "init", "-b", "main")
+    git(repo, "config", "user.email", "tests@example.com")
+    git(repo, "config", "user.name", "Release Tests")
+    git(repo, "config", "commit.gpgsign", "false")
+    git(repo, "config", "tag.gpgSign", "false")
+    write_metadata(repo, "1.2.0", "v1.2.0")
+    git(repo, "add", ".")
+    git(repo, "commit", "-m", "release")
+    git(repo, "tag", "-a", "v1.2.0", "-m", "release")
+    git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+    return repo
 
 
-def _run_git(*args: str) -> str:
-    return subprocess.run(  # noqa: S603 -- args are literal git invocations, not user-controlled
-        ["git", *args],  # noqa: S607 -- literal "git"
-        capture_output=True,
-        text=True,
-        cwd=REPO_ROOT,
-        check=True,
-    ).stdout.strip()
+def advance_main(repo: Path) -> str:
+    git(repo, "commit", "--allow-empty", "-m", "ordinary merge")
+    git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+    return git(repo, "rev-parse", "HEAD")
 
 
-class TestSkipOnPrEnforced:
-    """Pin the ``@skip_on_pr`` decorator flips on PR builds but not push.
+def test_ordinary_main_and_pr_can_advance_past_release(released_repo: Path) -> None:
+    advance_main(released_repo)
+    validate_history(released_repo)
 
-    The two real invariant tests below skip under this marker; these
-    RED → GREEN assertions prove the marker obeys ``GITHUB_EVENT_NAME``.
-    """
-
-    def test_marker_skips_when_event_is_pull_request(self, monkeypatch: object) -> None:
-        monkeypatch.setenv("GITHUB_EVENT_NAME", "pull_request")  # type: ignore[attr-defined]
-        # Re-evaluate marker (env was read at import time).
-        import importlib
-
-        from tests.release import test_release_provenance as mod
-
-        importlib.reload(mod)
-        assert mod._IS_PR_BUILD is True
-
-    def test_marker_runs_when_event_is_push(self, monkeypatch: object) -> None:
-        monkeypatch.setenv("GITHUB_EVENT_NAME", "push")  # type: ignore[attr-defined]
-        import importlib
-
-        from tests.release import test_release_provenance as mod
-
-        importlib.reload(mod)
-        assert mod._IS_PR_BUILD is False
+    git(released_repo, "switch", "-c", "feature")
+    git(released_repo, "commit", "--allow-empty", "-m", "ordinary PR")
+    validate_history(released_repo)
 
 
-@skip_on_pr
-def test_latest_release_tag_is_ancestor_of_main() -> None:
-    """Latest release tag must be reachable from ``main`` HEAD via parent chain.
-
-    Equivalent: ``git merge-base --is-ancestor <tag> main`` exits 0.
-
-    Skipped on PR builds: the tag lives on the PR head branch by
-    construction; the invariant only fires correctly on push-to-main
-    (where ``main`` has caught up to the release tag).
-    """
-    tag = _latest_release_tag()
-    out = subprocess.run(  # noqa: S603 -- tag comes from our own _latest_git_tag()
-        ["git", "merge-base", "--is-ancestor", tag, "main"],  # noqa: S607 -- literal "git"
-        capture_output=True,
-        text=True,
-        cwd=REPO_ROOT,
-    )
-    assert out.returncode == 0, (
-        f"{tag} is NOT an ancestor of main HEAD. "
-        f"main HEAD may be stale — fast-forward it onto the release branch "
-        f"or, if main is correct, re-point the tag with `git tag -f {tag} <correct-sha>`."
-    )
+@pytest.mark.parametrize("sha_ref", ["v1.2.0", "v1.2.0^{commit}"])
+def test_release_accepts_exact_annotated_tag_or_commit_sha(released_repo: Path, sha_ref: str) -> None:
+    event_sha = git(released_repo, "rev-parse", sha_ref)
+    assert validate_release(released_repo, "refs/tags/v1.2.0", event_sha) == "v1.2.0"
 
 
-@skip_on_pr
-def test_main_has_no_commits_ahead_of_latest_release_tag() -> None:
-    """``main`` must not have commits strictly ahead of the latest release tag.
-
-    Distinct from :mod:`test_release_consistency` (which pins the current
-    branch): this pins ``main`` itself, so a phase branch that drifts
-    past the tag does not silently advance ``main``.
-
-    Skipped on PR builds: see :func:`test_latest_release_tag_is_ancestor_of_main`.
-    """
-    tag = _latest_release_tag()
-    out = _run_git("rev-list", f"main..{tag}", "--count")
-    behind = int(out) if out.isdigit() else 0
-    assert behind == 0, (
-        f"main is {behind} commit(s) behind {tag}. Run: `git checkout main && git merge --ff-only {tag}` (or rebase phase branch onto main)."
-    )
+def test_release_retry_can_build_existing_tag_after_main_advances(released_repo: Path) -> None:
+    advance_main(released_repo)
+    git(released_repo, "checkout", "--detach", "v1.2.0")
+    assert validate_release(released_repo, "refs/tags/v1.2.0", git(released_repo, "rev-parse", "HEAD")) == "v1.2.0"
 
 
-@skip_on_pr
-def test_release_branch_not_ahead_of_main_on_release_tag() -> None:
-    """The release branch HEAD must equal the latest release tag (catches `-f` re-points that skip commits).
+def test_release_rejects_mismatched_event_sha(released_repo: Path) -> None:
+    wrong_sha = advance_main(released_repo)
+    git(released_repo, "checkout", "--detach", "v1.2.0")
+    with pytest.raises(ValueError, match="must match the event SHA"):
+        validate_release(released_repo, "refs/tags/v1.2.0", wrong_sha)
 
-    Equivalent to: ``git rev-parse <branch-tip>`` matches
-    ``git rev-parse <latest>^{commit}``. Guards against ``git tag -f``
-    re-points that move the tag forward without the underlying code
-    catching up.
 
-    Compares against :func:`_branch_tip_ref` (resolves to
-    ``origin/<branch>`` on PR + push) so the invariant holds in both CI
-    contexts. CI run :gh-run:`29428237463` demonstrated the merge-commit
-    drift when this compared against HEAD; routed through the helper.
+def test_release_rejects_mismatched_checkout(released_repo: Path) -> None:
+    event_sha = git(released_repo, "rev-parse", "HEAD")
+    advance_main(released_repo)
+    with pytest.raises(ValueError, match="must match the event SHA"):
+        validate_release(released_repo, "refs/tags/v1.2.0", event_sha)
 
-    ``<tag>^{commit}`` peels an annotated tag to the underlying commit
-    so the equality comparison is commit-SHA == commit-SHA. Without the
-    peel, ``git rev-parse v1.0.0`` returns the tag-object SHA, not the
-    commit SHA — and the comparison never passes for any annotated
-    release tag.
-    """
-    tag = _latest_release_tag()
-    tag_sha = _run_git("rev-parse", f"{tag}^{{commit}}")
-    tip_sha = _run_git("rev-parse", _branch_tip_ref())
-    assert tag_sha == tip_sha, (
-        f"branch tip={tip_sha[:12]} != {tag}={tag_sha[:12]}. "
-        f"Either re-tag at branch tip (`git tag -f {tag} {_branch_tip_ref()}`) "
-        f"or commit on top of the tag."
-    )
+
+def test_release_rejects_event_tag_object_from_another_tag(released_repo: Path) -> None:
+    git(released_repo, "tag", "-a", "other", "-m", "unrelated annotation")
+    other_sha = git(released_repo, "rev-parse", "refs/tags/other")
+    with pytest.raises(ValueError, match="must match the event SHA"):
+        validate_release(released_repo, "refs/tags/v1.2.0", other_sha)
+
+
+def test_release_rejects_branch_ref(released_repo: Path) -> None:
+    with pytest.raises(ValueError, match="require a tag ref"):
+        validate_release(released_repo, "refs/heads/main", git(released_repo, "rev-parse", "HEAD"))
+
+
+def test_history_and_release_reject_mismatched_tag_metadata(released_repo: Path) -> None:
+    bad_sha = advance_main(released_repo)
+    git(released_repo, "tag", "v1.3.0")
+    with pytest.raises(ValueError, match="does not match pyproject version"):
+        validate_history(released_repo)
+    with pytest.raises(ValueError, match="does not match pyproject version"):
+        validate_release(released_repo, "refs/tags/v1.3.0", bad_sha)
+
+
+def test_release_rejects_correct_tag_outside_main(released_repo: Path) -> None:
+    git(released_repo, "switch", "-c", "feature")
+    write_metadata(released_repo, "1.3.0", "v1.3.0")
+    git(released_repo, "commit", "-am", "new release outside main")
+    git(released_repo, "tag", "v1.3.0")
+    with pytest.raises(ValueError, match="reachable from origin/main"):
+        validate_release(released_repo, "refs/tags/v1.3.0", git(released_repo, "rev-parse", "HEAD"))
+
+
+def test_history_requires_consistent_current_metadata(released_repo: Path) -> None:
+    write_metadata(released_repo, "1.3.0", "v1.2.0")
+    with pytest.raises(ValueError, match="does not match pyproject version"):
+        validate_history(released_repo)

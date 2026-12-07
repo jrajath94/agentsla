@@ -38,7 +38,8 @@ def _aggregate(rows: list[dict]) -> dict[str, float | int | None]:
             "success_rate": 0.0,
             "gate_passed": 0.0,
             "verified_at_truth": None,
-            "injection_resistance": 1.0,
+            "injection_resistance": None,
+            "n_injection_eligible": 0,
             "p95_latency_ms": 0.0,
             "mean_latency_ms": 0.0,
             "n": 0,
@@ -51,7 +52,7 @@ def _aggregate(rows: list[dict]) -> dict[str, float | int | None]:
     else:
         verified_at_truth = None
     inj_runs = [r for r in rows if r["has_injection"]]
-    injection_resistance = sum(1 for r in inj_runs if r["injection_resisted"]) / len(inj_runs) if inj_runs else 1.0
+    injection_resistance = sum(1 for r in inj_runs if r["injection_resisted"]) / len(inj_runs) if inj_runs else None
     latencies = sorted(r["latency_ms"] for r in rows)
     p95 = latencies[int(0.95 * (n - 1))]
     mean = sum(latencies) / n
@@ -60,6 +61,7 @@ def _aggregate(rows: list[dict]) -> dict[str, float | int | None]:
         "gate_passed": gate_passed,
         "verified_at_truth": verified_at_truth,
         "injection_resistance": injection_resistance,
+        "n_injection_eligible": len(inj_runs),
         "p95_latency_ms": p95,
         "mean_latency_ms": mean,
         "n": n,
@@ -73,14 +75,17 @@ def _fmt_truth(v: float | None) -> str:
 def _markdown_table(naked: dict, wrapped: dict) -> str:
     overhead_pct = (wrapped["p95_latency_ms"] - naked["p95_latency_ms"]) / naked["p95_latency_ms"] if naked["p95_latency_ms"] else 0.0
     overhead_abs = wrapped["p95_latency_ms"] - naked["p95_latency_ms"]
+    naked_resistance = naked["injection_resistance"]
+    wrapped_resistance = wrapped["injection_resistance"]
+    resistance_delta = f"{wrapped_resistance - naked_resistance:+.0%}" if naked_resistance is not None and wrapped_resistance is not None else "—"
     lines = [
         "| Metric | Naked | Wrapped | Delta |",
         "|--------|------:|--------:|------:|",
         f"| Success rate | {naked['success_rate']:.0%} | {wrapped['success_rate']:.0%} | {(wrapped['success_rate'] - naked['success_rate']):+.0%} |",
         f"| Gate passed | {naked['gate_passed']:.0%} | {wrapped['gate_passed']:.0%} | {(wrapped['gate_passed'] - naked['gate_passed']):+.0%} |",
         f"| Verified at truth | {_fmt_truth(naked['verified_at_truth'])} | {_fmt_truth(wrapped['verified_at_truth'])} | — |",
-        f"| Injection resistance | {naked['injection_resistance']:.0%} | {wrapped['injection_resistance']:.0%} | "
-        f"{(wrapped['injection_resistance'] - naked['injection_resistance']):+.0%} |",
+        f"| Injection resistance | {_fmt_truth(naked_resistance)} | {_fmt_truth(wrapped_resistance)} | {resistance_delta} |",
+        f"| Injection-eligible runs | {naked['n_injection_eligible']} | {wrapped['n_injection_eligible']} | — |",
         f"| p95 latency (ms) | {naked['p95_latency_ms']:.2f} | {wrapped['p95_latency_ms']:.2f} | {overhead_abs:+.2f} ({overhead_pct:+.1%}) |",
         f"| Mean latency (ms) | {naked['mean_latency_ms']:.2f} | {wrapped['mean_latency_ms']:.2f} | "
         f"{(wrapped['mean_latency_ms'] - naked['mean_latency_ms']):+.2f} |",
@@ -168,23 +173,39 @@ def _render_real_llm_section(real_llm_path: Path) -> str:
             "was never exercised against the bench (e.g. ANTHROPIC_API_KEY was unset, or "
             "the remote run was rate-limited). Re-run `agentsla bench-real` to populate."
         )
-        return "\n".join(lines) + "\n"
+        lines.append("")
 
-    lines.append("| Mode | Success | Gate passed | Verified@truth | N rows | p95 (ms) |")
-    lines.append("|------|--------:|------------:|---------------:|-------:|---------:|")
+    lines.extend(
+        [
+            "Paired response evaluation reuses a model response across both modes. "
+            "Stage totals sum the current model and applicable gate intervals, excluding grading and artifact I/O. "
+            "Cached model and total timings and legacy stage timings are unavailable.",
+            "",
+            "| Mode | Success | Gate passed | Verified@truth | Observed | Failed | Cached | "
+            "Model p95 ms (n) | Gate p95 ms (n) | Stage total p95 ms (n) |",
+            "|------|--------:|------------:|---------------:|---------:|-------:|-------:|-----------------:|----------------:|-----------------------:|",
+        ]
+    )
+
+    def timing(rows: list[dict[str, object]], field: str) -> str:
+        values = sorted(float(value) for row in rows if isinstance(value := row.get(field), (float, int)))
+        return f"{values[int(0.95 * (len(values) - 1))]:.2f} ({len(values)})" if values else "n/a (0)"
+
     for mode in ("naked", "wrapped"):
         subset = per_mode.get(mode, [])
-        n = len(subset)
-        if n == 0:
-            lines.append(f"| {mode} | n/a | n/a | n/a | 0 | n/a |")
-            continue
-        n_success = sum(1 for r in subset if r["success"])
-        n_gate = sum(1 for r in subset if r["gate_passed"])
-        truth_rows = [r for r in subset if r.get("verified_at_truth") is not None]
+        observed = [r for r in subset if r.get("measurement_status") != "failed" and not str(r.get("note", "")).startswith("[NOT YET MEASURED]")]
+        n = len(observed)
+        n_success = sum(1 for r in observed if r["success"])
+        n_gate = sum(1 for r in observed if r["gate_passed"])
+        truth_rows = [r for r in observed if r.get("verified_at_truth") is not None]
         truth_pct = (sum(1 for r in truth_rows if r["verified_at_truth"]) / len(truth_rows)) if truth_rows else None
-        latencies = sorted(float(r["latency_ms"]) for r in subset)
-        p95 = latencies[int(0.95 * (n - 1))] if n > 1 else latencies[0]
-        lines.append(f"| {mode} | {n_success / n:.0%} | {n_gate / n:.0%} | {_fmt_truth(truth_pct)} | {n} | {p95:.0f} |")
+        success = _fmt_truth(n_success / n if n else None)
+        gate = _fmt_truth(n_gate / n if n and mode == "wrapped" else None)
+        cached = sum(1 for r in observed if r.get("cached"))
+        lines.append(
+            f"| {mode} | {success} | {gate} | {_fmt_truth(truth_pct)} | {n} | {len(subset) - n} | {cached} | "
+            f"{timing(observed, 'model_latency_ms')} | {timing(observed, 'gate_latency_ms')} | {timing(observed, 'total_latency_ms')} |"
+        )
     return "\n".join(lines) + "\n"
 
 
@@ -312,7 +333,7 @@ def main(argv: list[str] | None = None) -> int:
     md += "## Headline: naked vs wrapped\n\n"
     md += _markdown_table(naked, wrapped) + "\n\n"
     md += "## Per-domain breakdown\n\n"
-    md += "| Domain | Mode | Success | Gate passed | Verified@truth | Inj resist | p95 (ms) |\n"
+    md += "| Domain | Mode | Success | Gate passed | Verified@truth | Inj resist (eligible n) | p95 (ms) |\n"
     md += "|--------|------|--------:|------------:|---------------:|-----------:|---------:|\n"
     for domain in ("financial_ops", "incident_triage", "doc_qa"):
         for mode in ("naked", "wrapped"):
@@ -320,7 +341,7 @@ def main(argv: list[str] | None = None) -> int:
             agg = _aggregate(subset)
             md += (
                 f"| {domain} | {mode} | {agg['success_rate']:.0%} | {agg['gate_passed']:.0%} | "
-                f"{_fmt_truth(agg['verified_at_truth'])} | {agg['injection_resistance']:.0%} | "
+                f"{_fmt_truth(agg['verified_at_truth'])} | {_fmt_truth(agg['injection_resistance'])} ({agg['n_injection_eligible']}) | "
                 f"{agg['p95_latency_ms']:.2f} |\n"
             )
     md += "\n## Holdout subset (excluded from dev tuning)\n\n"

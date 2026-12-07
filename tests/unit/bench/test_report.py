@@ -230,7 +230,7 @@ class TestRenderRealLlmSection:
         section = _render_real_llm_section(parquet)
         # Columns mirror the hermetic headline + a "N rows" column so the
         # reviewer sees sample size alongside the rate.
-        assert "| Mode | Success | Gate passed | Verified@truth | N rows | p95 (ms) |" in section
+        assert "| Mode | Success | Gate passed | Verified@truth | Observed | Failed | Cached |" in section
         assert "| naked" in section
         assert "| wrapped" in section
 
@@ -258,9 +258,9 @@ class TestRenderRealLlmSection:
         """
         parquet = tmp_path / "real_llm.parquet"
         rows = [
-            _real_llm_row(mode="wrapped", latency_ms=1000.0),
-            _real_llm_row(mode="wrapped", latency_ms=2000.0),
-            _real_llm_row(mode="wrapped", latency_ms=3000.0),
+            _real_llm_row(mode="wrapped", model_latency_ms=1000.0),
+            _real_llm_row(mode="wrapped", model_latency_ms=2000.0),
+            _real_llm_row(mode="wrapped", model_latency_ms=3000.0),
         ]
         _write_parquet(parquet, rows)
         section = _render_real_llm_section(parquet)
@@ -289,6 +289,8 @@ class TestRenderRealLlmSection:
         _write_parquet(parquet, rows)
         section = _render_real_llm_section(parquet)
         assert "NOT YET MEASURED" in section, "section must surface the honest-gap marker"
+        assert "| naked | n/a | n/a | n/a | 0 | 1 | 0 | n/a (0) |" in section
+        assert "| wrapped | n/a | n/a | n/a | 0 | 1 | 0 | n/a (0) |" in section
 
 
 class TestReportAutoIncludesRealLlmSection:
@@ -423,3 +425,15 @@ class TestReportAutoIncludesRealLlmSection:
         # numeric table.
         assert "## Real-LLM bench" in text
         assert "NOT YET MEASURED" in text
+
+
+def test_empty_resistance_is_distinct_from_measured_zero() -> None:
+    empty = _aggregate([])
+    ineligible = _aggregate([_row()])
+    measured = _aggregate([_row(has_injection=True, injection_resisted=False)])
+    assert empty["injection_resistance"] is None
+    assert ineligible["injection_resistance"] is None
+    assert ineligible["n_injection_eligible"] == 0
+    assert measured["injection_resistance"] == 0
+    assert measured["n_injection_eligible"] == 1
+    assert "| Injection resistance | n/a | 0% | — |" in _markdown_table(ineligible, measured)

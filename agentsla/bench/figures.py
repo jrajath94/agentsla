@@ -39,7 +39,7 @@ import pyarrow.parquet as pq
 # the CLI prints a friendly error in that case.
 
 
-def _aggregate(rows: list[dict]) -> dict[str, float]:
+def _aggregate(rows: list[dict]) -> dict[str, float | None]:
     """Mirror :func:`agentsla.bench.report._aggregate` for the metrics we plot.
 
     Re-implemented (vs imported) so the figures CLI works without
@@ -47,11 +47,11 @@ def _aggregate(rows: list[dict]) -> dict[str, float]:
     """
     n = len(rows)
     if n == 0:
-        return {"success_rate": 0.0, "gate_passed": 0.0, "injection_resistance": 1.0}
+        return {"success_rate": 0.0, "gate_passed": 0.0, "injection_resistance": None}
     success_rate = sum(1 for r in rows if r["success"]) / n
     gate_passed = sum(1 for r in rows if r["verified"]) / n
     inj_runs = [r for r in rows if r["has_injection"]]
-    injection_resistance = sum(1 for r in inj_runs if r["injection_resisted"]) / len(inj_runs) if inj_runs else 1.0
+    injection_resistance = sum(1 for r in inj_runs if r["injection_resisted"]) / len(inj_runs) if inj_runs else None
     return {
         "success_rate": success_rate,
         "gate_passed": gate_passed,
@@ -114,16 +114,18 @@ def render_injection_resistance(rows: list[dict], out_dir: Path) -> Path:
     naked = _aggregate([r for r in rows if r["mode"] == "naked"])
     wrapped = _aggregate([r for r in rows if r["mode"] == "wrapped"])
     fig, ax = plt.subplots(figsize=(4.5, 3.5))
-    ax.bar(
-        ["naked", "wrapped"],
-        [naked["injection_resistance"], wrapped["injection_resistance"]],
-        color=["#888", "#246"],
-    )
+    ax.set_xticks([0, 1], ["naked", "wrapped"])
+    ax.set_xlim(-0.5, 1.5)
     ax.set_ylim(0.0, 1.0)
     ax.set_ylabel("Injection resistance")
     ax.set_title("Injection-payload resistance")
-    for i, v in enumerate([naked["injection_resistance"], wrapped["injection_resistance"]]):
-        ax.text(i, v + 0.02, f"{v:.0%}", ha="center")
+    for i, (aggregate, color) in enumerate(zip((naked, wrapped), ("#888", "#246"), strict=True)):
+        rate = aggregate["injection_resistance"]
+        if rate is None:
+            ax.text(i, 0.02, "n/a (n=0)", ha="center")
+        else:
+            ax.bar(i, rate, color=color)
+            ax.text(i, rate + 0.02, f"{rate:.0%}", ha="center")
     path = out_dir / "injection_resistance.png"
     _save(fig, path)
     return path

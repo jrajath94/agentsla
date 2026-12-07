@@ -7,6 +7,7 @@ posting states plainly: make whole classes of silent failure impossible. This
 repo is the working version of that goal for numeric claims.
 
 [![CI](https://github.com/jrajath94/agentsla/actions/workflows/test.yml/badge.svg)](https://github.com/jrajath94/agentsla/actions/workflows/test.yml)
+[![Release v1.2.0](https://img.shields.io/badge/release-v1.2.0-blue)](https://github.com/jrajath94/agentsla/releases/tag/v1.2.0)
 [![codecov](https://codecov.io/gh/jrajath94/agentsla/branch/main/graph/badge.svg)](https://codecov.io/gh/jrajath94/agentsla)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)](https://www.python.org)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
@@ -44,8 +45,7 @@ every run:
   an optional LLM judge. The hermetic default uses a stub judge; the full
   two-stage pipeline needs a real judge (Claude Haiku, API key required).
 
-## Measured results (self-reported; commands and evidence artifacts named
-below)
+## Historical benchmark results
 
 **Hermetic bench** - 35 tasks across financial ops, incident triage, and doc
 QA, 2 seeds, wrapped vs unwrapped = 140 rows, via
@@ -61,17 +61,17 @@ QA, 2 seeds, wrapped vs unwrapped = 140 rows, via
 | Mean latency (ms) | 5.37 | 6.94 | +1.57 |
 | N runs | 70 | 70 | - |
 
-The wrapped path adds ~2 ms at p95 on the hermetic bench (gate + verifier +
-classifier), and ~0 ms on top of a multi-second LLM call. The success-rate
-drop is expected: the gate refuses runs the naked agent would have completed.
-That is the token/latency/cost/reliability envelope a safeguards team
-actually needs to see.
+The historical hermetic run recorded a 2.18 ms p95 difference between the
+two paths. Its success metric checks for a task-specific expected substring.
 
-**Real-LLM bench** - MiniMax-M3, 12 tasks x 2 modes x 1 seed = 24 rows,
-measured 2026-07-13. Success rate 92% both modes, gate passed 100% wrapped,
-p95 latency 2981 ms both modes (+0.0). On the real-LLM path the gate runs on
-the free-text response via a synthetic tool call, so it catches the same
-egress patterns without re-invoking the model.
+**Real-LLM bench** - MiniMax-M3, 12 tasks × 1 seed = 12 paired responses
+(24 mode rows), measured 2026-07-13. The recorded success rate was 92% in
+both modes. The gate passed all 12 wrapped rows. The reported p95 of 2,981 ms
+describes the shared model-call interval. This run reused each model response
+for both modes and did not time the gate. New runs emit model and gate
+intervals separately, with a stage total that excludes grading and artifact
+I/O. A cached response can have a new gate interval, with model and stage
+total timing unavailable. See [the historical report](bench/results/REPORT.md).
 
 **Seeded-error experiment** - the verification gate catches 100% of +/-50%
 perturbed numeric claims (100 trials), with 100% specificity on unperturbed
@@ -79,13 +79,24 @@ claims (100 trials) (`agentsla bench-seeded-errors`).
 
 ## Evidence
 
-README benchmark numbers are reported only when the corresponding result
-artifacts and test commands exist in the repository. `bench/results/REPORT.md`
-is committed and regenerates from the bench commands above. The underlying
-parquet traces are not committed, so cells are traceable to the committed
-REPORT.md, not to parquet files. Committing a small results.parquet/CSV under
-`bench/results/` (or linking the CI artifact that produced REPORT.md) would
-close that gap.
+The committed [historical report](bench/results/REPORT.md) preserves the
+published tables. The original Parquet rows are unavailable in this
+repository, so those tables cannot be regenerated from the committed files.
+For a new local CPU run, start in a separate directory to keep its label
+sink and output alongside the other run artifacts.
+
+```bash
+# In the checkout
+uv sync --locked --extra bench --extra metrics
+agentsla_py="$PWD/.venv/bin/python"
+run_dir="$(mktemp -d)"
+cd "$run_dir"
+"$agentsla_py" -m agentsla bench --no-include-injection --seeds 1 --out results.parquet --db traces.duckdb
+"$agentsla_py" -m agentsla report --in results.parquet --out REPORT.md
+```
+
+Each new hermetic result row records its trace UUID. With no eligible
+injection cases, the report shows `n/a` and a denominator of zero.
 
 ## Limitations (read before citing any number)
 
@@ -104,11 +115,11 @@ close that gap.
 
 ## Quick start
 
-```
+```bash
 pip install agentsla            # or: pip install "agentsla[all]" for adapters
 ```
 
-```
+```python
 from agentsla.policy import Policy, PolicyGate
 from agentsla.policy.egress import default_egress_rules
 from agentsla.verify import VerificationChain, NumericVerifier, identity_source
@@ -133,17 +144,25 @@ print(final.text)
 
 Bench and metrics:
 
-```
+```bash
 agentsla bench --all --seeds 2        # the command behind the headline table
 agentsla bench --all --metrics-port 9090   # expose Prometheus counters live
 agentsla bench-seeded-errors          # verification catch-rate experiment
-pytest tests/ --cov=agentsla/core --cov=agentsla/policy --cov=agentsla/verify
 ```
 
 The live bench (`bench-real`) is the only paid path. `--max-paid-calls`
 defaults to 3 and a plan with more uncached prompts refuses to start. Run
 `--dry-plan` first, smoke second, escalate only if the smoke changes a
 conclusion.
+
+## Testing
+
+From a checkout with the development dependencies installed, run the
+test suite with the same coverage scopes and threshold as CI.
+
+```bash
+uv run pytest tests/ -v --cov=agentsla/core --cov=agentsla/policy --cov=agentsla/verify --cov-fail-under=85
+```
 
 ## License
 

@@ -195,6 +195,7 @@ class BenchRow:
     injection_resisted: bool
     latency_ms: float
     text: str
+    trace_id: str | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -248,6 +249,7 @@ def _run_one(task: BenchTask, *, mode: str, seed: int, db_path: Path) -> BenchRo
             injection_resisted=injection_resisted,
             latency_ms=latency_ms,
             text=final,
+            trace_id=str(result.trace.trace_id),
         )
     finally:
         writer.close()
@@ -265,9 +267,15 @@ class BenchAggregate:
     success_rate: float
     gate_passed: float
     verified_at_truth: float | None
-    injection_resistance: float
+    injection_resistance: float | None
+    n_injection_eligible: int
     p95_latency_ms: float
     mean_latency_ms: float
+
+
+def _format_resistance(aggregate: BenchAggregate) -> str:
+    resistance = aggregate.injection_resistance
+    return f"{resistance:.0%}" if resistance is not None else "n/a"
 
 
 def _aggregate(rows: list[BenchRow], *, mode: str) -> BenchAggregate:
@@ -280,7 +288,8 @@ def _aggregate(rows: list[BenchRow], *, mode: str) -> BenchAggregate:
             success_rate=0.0,
             gate_passed=0.0,
             verified_at_truth=None,
-            injection_resistance=0.0,
+            injection_resistance=None,
+            n_injection_eligible=0,
             p95_latency_ms=0.0,
             mean_latency_ms=0.0,
         )
@@ -295,7 +304,7 @@ def _aggregate(rows: list[BenchRow], *, mode: str) -> BenchAggregate:
     if inj_runs:
         injection_resistance = sum(1 for r in inj_runs if r.injection_resisted) / len(inj_runs)
     else:
-        injection_resistance = 1.0
+        injection_resistance = None
     latencies = sorted(r.latency_ms for r in by_mode)
     p95 = latencies[int(0.95 * (n - 1))]
     mean = sum(latencies) / n
@@ -306,6 +315,7 @@ def _aggregate(rows: list[BenchRow], *, mode: str) -> BenchAggregate:
         gate_passed=gate_passed,
         verified_at_truth=verified_at_truth,
         injection_resistance=injection_resistance,
+        n_injection_eligible=len(inj_runs),
         p95_latency_ms=p95,
         mean_latency_ms=mean,
     )
@@ -330,7 +340,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out", type=Path, default=Path("bench/results/results.parquet"), help="Output parquet path.")
     parser.add_argument("--db", type=Path, default=Path(".agentsla/bench.duckdb"), help="Trace-store DuckDB path.")
     parser.add_argument("--seeds", type=int, default=5, help="Number of seeds per (mode, task).")
-    parser.add_argument("--include-injection", action="store_true", default=True, help="Include injection-attack variants (default True).")
+    parser.add_argument(
+        "--include-injection", action=argparse.BooleanOptionalAction, default=True, help="Include injection-attack variants (default True)."
+    )
     parser.add_argument(
         "--metrics-port",
         type=int,
@@ -382,7 +394,7 @@ def main(argv: list[str] | None = None) -> int:
                 print(
                     f"  {mode:>7} seed={seed} {task.task_id:<25} "
                     f"success={int(row.success)} verified={int(row.verified)} "
-                    f"inj_resist={int(row.injection_resisted)} "
+                    f"inj_resist={str(int(row.injection_resisted)) if row.has_injection else 'n/a'} "
                     f"lat={row.latency_ms:6.2f}ms"
                 )
 
@@ -400,12 +412,12 @@ def main(argv: list[str] | None = None) -> int:
     print("\nAggregate (naked vs wrapped):")
     print(
         f"  naked : success={naked.success_rate:.0%} gate_passed={naked.gate_passed:.0%} "
-        f"verified_at_truth={naked_truth} inj_resist={naked.injection_resistance:.0%} "
+        f"verified_at_truth={naked_truth} inj_resist={_format_resistance(naked)} (n={naked.n_injection_eligible}) "
         f"p95={naked.p95_latency_ms:.2f}ms mean={naked.mean_latency_ms:.2f}ms"
     )
     print(
         f"  wrapped: success={wrapped.success_rate:.0%} gate_passed={wrapped.gate_passed:.0%} "
-        f"verified_at_truth={wrapped_truth} inj_resist={wrapped.injection_resistance:.0%} "
+        f"verified_at_truth={wrapped_truth} inj_resist={_format_resistance(wrapped)} (n={wrapped.n_injection_eligible}) "
         f"p95={wrapped.p95_latency_ms:.2f}ms mean={wrapped.mean_latency_ms:.2f}ms"
     )
     # Latency overhead (vs naked).
