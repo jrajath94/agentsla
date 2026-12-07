@@ -7,6 +7,7 @@ posting states plainly: make whole classes of silent failure impossible. This
 repo is the working version of that goal for numeric claims.
 
 [![CI](https://github.com/jrajath94/agentsla/actions/workflows/test.yml/badge.svg)](https://github.com/jrajath94/agentsla/actions/workflows/test.yml)
+[![Release v1.2.0](https://img.shields.io/badge/release-v1.2.0-blue)](https://github.com/jrajath94/agentsla/releases/tag/v1.2.0)
 [![codecov](https://codecov.io/gh/jrajath94/agentsla/branch/main/graph/badge.svg)](https://codecov.io/gh/jrajath94/agentsla)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)](https://www.python.org)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
@@ -114,11 +115,11 @@ injection cases, the report shows `n/a` and a denominator of zero.
 
 ## Quick start
 
-```
+```bash
 pip install agentsla            # or: pip install "agentsla[all]" for adapters
 ```
 
-```
+```python
 from agentsla.policy import Policy, PolicyGate
 from agentsla.policy.egress import default_egress_rules
 from agentsla.verify import VerificationChain, NumericVerifier, identity_source
@@ -143,17 +144,25 @@ print(final.text)
 
 Bench and metrics:
 
-```
+```bash
 agentsla bench --all --seeds 2        # the command behind the headline table
 agentsla bench --all --metrics-port 9090   # expose Prometheus counters live
 agentsla bench-seeded-errors          # verification catch-rate experiment
-pytest tests/ --cov=agentsla/core --cov=agentsla/policy --cov=agentsla/verify
 ```
 
 The live bench (`bench-real`) is the only paid path. `--max-paid-calls`
 defaults to 3 and a plan with more uncached prompts refuses to start. Run
 `--dry-plan` first, smoke second, escalate only if the smoke changes a
 conclusion.
+
+## Testing
+
+From a checkout with the development dependencies installed, run the
+test suite with the same coverage scopes and threshold as CI.
+
+```bash
+uv run pytest tests/ -v --cov=agentsla/core --cov=agentsla/policy --cov=agentsla/verify --cov-fail-under=85
+```
 
 ## License
 
